@@ -105,6 +105,10 @@ cd rules-tests && npm run test:payments      # اختبار الدفع كامل 
 
 ---
 
+## بدون جهاز ماك؟
+
+اتبع **[CODEMAGIC_SETUP.md](CODEMAGIC_SETUP.md)**: بناء آيفون وأندرويد ونشر السيرفر من جوالك عن طريق Codemagic.
+
 ## خطوات النشر (مرة واحدة)
 
 ### 1) Firebase Console (المشروع `thamer-e0fdd`)

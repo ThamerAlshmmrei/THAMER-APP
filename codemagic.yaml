@@ -1,0 +1,201 @@
+# إعداد Codemagic لتطبيق ثامر: بناء ونشر بدون جهاز ماك.
+# دليل الخطوات بالعربي: CODEMAGIC_SETUP.md
+#
+# كل الـ workflows تشتغل يدوياً من موقع Codemagic (زر Start new build)،
+# ولا يتغير شي في مشروعك إلا إذا ضغطت أنت.
+
+definitions:
+  flutter_version: &flutter_version stable
+
+  scripts:
+    - &pub_get
+      name: تجهيز الحزم
+      script: flutter pub get
+    - &analyze
+      name: فحص الكود
+      script: flutter analyze --no-fatal-infos
+    - &unit_tests
+      name: الاختبارات
+      script: flutter test
+
+workflows:
+  # ------------------------------------------------------------------
+  # 1) نسخة آيفون ← TestFlight
+  # ------------------------------------------------------------------
+  ios-release:
+    name: iOS → TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    integrations:
+      # اسم مفتاح App Store Connect API كما تحفظه في Codemagic
+      app_store_connect: Thamer ASC Key
+    environment:
+      flutter: *flutter_version
+      xcode: latest
+      cocoapods: default
+      groups:
+        - moyasar
+      ios_signing:
+        distribution_type: app_store
+        bundle_identifier: com.thamer.thamer
+      vars:
+        BUNDLE_ID: com.thamer.thamer
+    scripts:
+      - *pub_get
+      - *analyze
+      - *unit_tests
+      - name: تجهيز التوقيع
+        script: xcode-project use-profiles
+      - name: بناء نسخة آيفون
+        script: |
+          LATEST=$(app-store-connect get-latest-testflight-build-number "$BUNDLE_ID" 2>/dev/null || echo 0)
+          flutter build ipa --release \
+            --build-number=$((LATEST + 1)) \
+            --export-options-plist=/Users/builder/export_options.plist \
+            --dart-define=MOYASAR_PUBLISHABLE_KEY=$MOYASAR_PUBLISHABLE_KEY \
+            --dart-define=APPLE_PAY_MERCHANT_ID=${APPLE_PAY_MERCHANT_ID:-}
+    artifacts:
+      - build/ios/ipa/*.ipa
+    publishing:
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
+
+  # ------------------------------------------------------------------
+  # 2) نسخة أندرويد ← Google Play (اختبار داخلي)
+  # ------------------------------------------------------------------
+  android-release:
+    name: Android → Google Play
+    instance_type: linux_x2
+    max_build_duration: 60
+    environment:
+      flutter: *flutter_version
+      groups:
+        - moyasar
+        - google_play
+      android_signing:
+        # اسم مفتاح التوقيع كما ترفعه في Codemagic (Code signing identities)
+        - thamer_upload_key
+      vars:
+        PACKAGE_NAME: com.example.my_first_app
+    scripts:
+      - *pub_get
+      - *analyze
+      - *unit_tests
+      - name: تجهيز مفتاح التوقيع
+        script: |
+          cat > "$CM_BUILD_DIR/android/key.properties" <<EOF
+          storePassword=$CM_KEYSTORE_PASSWORD
+          keyPassword=$CM_KEY_PASSWORD
+          keyAlias=$CM_KEY_ALIAS
+          storeFile=$CM_KEYSTORE_PATH
+          EOF
+      - name: بناء نسخة أندرويد
+        script: |
+          LATEST=$(google-play get-latest-build-number --package-name "$PACKAGE_NAME" 2>/dev/null || echo 0)
+          flutter build appbundle --release \
+            --build-number=$((LATEST + 1)) \
+            --dart-define=MOYASAR_PUBLISHABLE_KEY=$MOYASAR_PUBLISHABLE_KEY
+    artifacts:
+      - build/app/outputs/bundle/release/*.aab
+    publishing:
+      google_play:
+        credentials: $GCLOUD_SERVICE_ACCOUNT_CREDENTIALS
+        track: internal
+        submit_as_draft: true
+
+  # ------------------------------------------------------------------
+  # 3) نسخة أندرويد للتجربة فقط (APK تنزله على أي جوال أندرويد)
+  #    ما تحتاج حساب Google Play ولا مفتاح توقيع.
+  # ------------------------------------------------------------------
+  android-test-apk:
+    name: Android → APK للتجربة
+    instance_type: linux_x2
+    max_build_duration: 45
+    environment:
+      flutter: *flutter_version
+      groups:
+        - moyasar
+    scripts:
+      - *pub_get
+      - *analyze
+      - *unit_tests
+      - name: بناء APK
+        script: |
+          flutter build apk --release \
+            --dart-define=MOYASAR_PUBLISHABLE_KEY=$MOYASAR_PUBLISHABLE_KEY
+    artifacts:
+      - build/app/outputs/flutter-apk/app-release.apk
+
+  # ------------------------------------------------------------------
+  # 4) نشر السيرفر على Firebase (القواعد، الـ Functions، الصفحات القانونية)
+  # ------------------------------------------------------------------
+  firebase-deploy:
+    name: Firebase → نشر السيرفر
+    instance_type: linux_x2
+    max_build_duration: 30
+    environment:
+      node: 22
+      groups:
+        - firebase
+      vars:
+        FIREBASE_PROJECT: thamer-e0fdd
+    scripts:
+      - name: صلاحية النشر
+        script: |
+          echo "$FIREBASE_SERVICE_ACCOUNT" > "$CM_BUILD_DIR/firebase-sa.json"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$CM_BUILD_DIR/firebase-sa.json" >> $CM_ENV
+      - name: تثبيت الأدوات
+        script: |
+          npm install -g firebase-tools
+          cd functions && npm ci
+      - name: فحص الـ Functions
+        script: cd functions && npm run lint
+      - name: حفظ مفاتيح ميسّر السرية
+        script: |
+          if [ -n "$MOYASAR_SECRET_KEY" ]; then
+            printf '%s' "$MOYASAR_SECRET_KEY" | firebase functions:secrets:set MOYASAR_SECRET_KEY \
+              --data-file=- --project "$FIREBASE_PROJECT" --force --non-interactive
+          fi
+          if [ -n "$MOYASAR_WEBHOOK_SECRET" ]; then
+            printf '%s' "$MOYASAR_WEBHOOK_SECRET" | firebase functions:secrets:set MOYASAR_WEBHOOK_SECRET \
+              --data-file=- --project "$FIREBASE_PROJECT" --force --non-interactive
+          fi
+      - name: النشر
+        script: |
+          firebase deploy \
+            --only firestore,storage,functions,hosting \
+            --project "$FIREBASE_PROJECT" \
+            --force --non-interactive
+      - name: تنظيف
+        script: rm -f "$CM_BUILD_DIR/firebase-sa.json"
+
+  # ------------------------------------------------------------------
+  # 5) توليد مفتاح توقيع أندرويد (مرة وحدة فقط)
+  #    يطلع ملف .jks تنزله وترفعه في Codemagic ← Code signing identities
+  # ------------------------------------------------------------------
+  android-generate-keystore:
+    name: Android → توليد مفتاح التوقيع (مرة وحدة)
+    instance_type: linux_x2
+    max_build_duration: 10
+    environment:
+      groups:
+        - keystore
+    scripts:
+      - name: توليد المفتاح
+        script: |
+          if [ ${#KEYSTORE_PASSWORD} -lt 8 ]; then
+            echo "KEYSTORE_PASSWORD لازم يكون 8 أحرف أو أكثر"; exit 1
+          fi
+          mkdir -p "$CM_BUILD_DIR/keystore"
+          keytool -genkeypair -v \
+            -keystore "$CM_BUILD_DIR/keystore/thamer-upload.jks" \
+            -alias upload -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$KEYSTORE_PASSWORD" -keypass "$KEYSTORE_PASSWORD" \
+            -dname "CN=Thamer, O=Thamer, C=SA"
+          keytool -list -v -keystore "$CM_BUILD_DIR/keystore/thamer-upload.jks" \
+            -alias upload -storepass "$KEYSTORE_PASSWORD" \
+            | grep -E "SHA1:|SHA256:" | tee "$CM_BUILD_DIR/keystore/fingerprints.txt"
+    artifacts:
+      - keystore/thamer-upload.jks
+      - keystore/fingerprints.txt
